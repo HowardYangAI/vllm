@@ -156,6 +156,113 @@ def _mxfp8_gemm(
     )
 
 
+@triton.jit
+def _expert_gemm_decode(
+    Act,
+    ActScale,
+    RowScale,
+    Weight,
+    WeightScale,
+    ExpertScale,
+    Out,
+    Tiles,
+    MAX_CTAS: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    TILE: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Optimized NVFP4 expert GEMM for decode (small tile, e.g., 8 or 16).
+
+    Key optimizations:
+    - BM matches TILE so no row padding waste
+    - BK divides K evenly (64 for K=2304, 128 for K=1152)
+    - Proper masking of valid rows and K elements
+    """
+    # Tile index (which expert segment)
+    tile = tl.program_id(0)
+    if tile >= tl.load(Tiles + 2 * MAX_CTAS):
+        return
+
+    # Load expert ID and row boundary for this tile
+    expert = tl.load(Tiles + tile).to(tl.int64)
+    row_end = tl.load(Tiles + MAX_CTAS + tile)
+
+    # Row indices for this block
+    row_offset = tile * TILE
+    rows = row_offset + tl.program_id(1) * BM + tl.arange(0, BM)
+    # Valid rows are those < row_end AND within this tile's segment
+    valid = (rows >= row_offset) & (rows < tl.minimum(row_end, row_offset + TILE))
+
+    # Column indices
+    cols = tl.program_id(2) * BN + tl.arange(0, BN)
+
+    # Accumulator
+    acc = tl.zeros((BM, BN), tl.float32)
+
+    # GEMM loop over K dimension
+    for k in range(tl.cdiv(K, BK)):
+        # Compute packed activation indices (NVFP4: 2 elements per byte)
+        # Each BK elements requires BK//2 packed bytes
+        packed_start = k * (BK // 2)
+        packed = packed_start + tl.arange(0, BK // 2)
+        packed_valid = packed < K // 2
+
+        # Compute scale group indices (1 scale per 16 elements)
+        group_start = k * (BK // 16)
+        groups = group_start + tl.arange(0, BK // 16)
+        group_valid = groups < K // 16
+
+        # Load activation with proper masking
+        # Act shape: [total_rows, K // 2] where total_rows is padded to TILE * MAX_CTAS
+        a = tl.load(
+            Act + rows[:, None].to(tl.int64) * (K // 2) + packed[None, :],
+            valid[:, None] & packed_valid[None, :],
+            other=0,
+        )
+
+        # Load activation scales
+        # Scale layout depends on TILE: R8c4 for TILE < 128, R128c4 otherwise
+        a_scale = tl.load(
+            ActScale + _scale_offsets(rows[:, None], groups[None, :], K // 16, TILE),
+            valid[:, None] & group_valid[None, :],
+            other=0.0,
+        )
+
+        # Load weight with proper masking
+        # Weight shape: [num_experts, N, K // 2]
+        w = tl.load(
+            Weight + (expert * N + cols[None, :]) * (K // 2) + packed[:, None],
+            (cols[None, :] < N) & packed_valid[:, None],
+            other=0,
+        )
+
+        # Load weight scales
+        # Weight scale shape: [num_experts, N, K // 16]
+        w_scale = tl.load(
+            WeightScale + (expert * N + cols[:, None]) * (K // 16) + groups[None, :],
+            (cols[:, None] < N) & group_valid[None, :],
+            other=0.0,
+        )
+
+        # Perform scaled GEMM using NVFP4 MMA
+        acc = tl.dot_scaled(a, a_scale, "e2m1", w, w_scale, "e2m1", acc)
+
+    # Apply expert scale and row scale
+    expert_scale = tl.load(ExpertScale + expert)
+    acc = acc * expert_scale
+    acc = acc * tl.load(RowScale + rows, valid, other=0)[:, None]
+
+    # Store result
+    tl.store(
+        Out + rows[:, None].to(tl.int64) * N + cols[None, :],
+        acc,
+        valid[:, None] & (cols[None, :] < N),
+    )
+
+
 def bmm(
     act: torch.Tensor,
     act_scale: torch.Tensor,
@@ -170,6 +277,7 @@ def bmm(
     """Multiply quantized expert rows, returning bf16 `[plan.rows, N]`."""
     del projection
     if weight.dtype == torch.float8_e4m3fn:
+        # MXFP8 path
         n, k = weight.shape[1:]
         assert k % 128 == 0
         if plan.tile <= 16:
@@ -201,34 +309,80 @@ def bmm(
             launch_pdl=True,
         )
         return out
+
     assert weight.dtype == torch.uint8
     n, k = weight.shape[1], weight.shape[2] * 2
-    block_m, block_n, num_warps = 32, 64, 4
-    if plan.tile >= 128 and n == 2304 and k in (1152, 2304):
-        # Mini's prefill tiles reuse each weight load across more routed rows.
-        block_m = 128
-        block_n = 128 if plan.tile >= 256 else 64
-        num_warps = 8
+
+    # NVFP4 path - use optimized decode kernel for small tiles
+    # Decode typically uses tile=8 or 16
+    if plan.tile <= 16:
+        # Use optimized decode kernel
+        # BM should match TILE to avoid row padding waste
+        # BK should divide K evenly: 64 for K=2304, 128 for K=1152
+        if k == 2304:
+            block_m, block_n, block_k = 16, 64, 64
+        elif k == 1152:
+            block_m, block_n, block_k = 16, 64, 128
+        else:
+            # Fallback to standard kernel for unusual shapes
+            block_m, block_n, block_k = 32, 64, 512
+        num_warps = 4
+    else:
+        # Prefill or larger tiles - use standard kernel
+        block_m, block_n, block_k = 32, 64, 512
+        num_warps = 4
+        if plan.tile >= 128 and n == 2304 and k in (1152, 2304):
+            block_m = 128
+            block_n = 128 if plan.tile >= 256 else 64
+            num_warps = 8
+
     out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
-    _expert_gemm[
-        (plan.max_ctas, triton.cdiv(plan.tile, block_m), triton.cdiv(n, block_n))
-    ](
-        act,
-        act_scale,
-        row_scale,
-        weight,
-        weight_scale,
-        ones,
-        out,
-        tiles,
-        MAX_CTAS=plan.max_ctas,
-        N=n,
-        K=k,
-        TILE=plan.tile,
-        BM=block_m,
-        BN=block_n,
-        BK=512,
-        num_warps=num_warps,
-        num_stages=2,
-    )
+
+    if plan.tile <= 16:
+        # Use optimized decode kernel
+        _expert_gemm_decode[
+            (plan.max_ctas, triton.cdiv(plan.tile, block_m), triton.cdiv(n, block_n))
+        ](
+            act,
+            act_scale,
+            row_scale,
+            weight,
+            weight_scale,
+            ones,
+            out,
+            tiles,
+            MAX_CTAS=plan.max_ctas,
+            N=n,
+            K=k,
+            TILE=plan.tile,
+            BM=block_m,
+            BN=block_n,
+            BK=block_k,
+            num_warps=num_warps,
+            num_stages=2,
+        )
+    else:
+        # Use standard kernel
+        _expert_gemm[
+            (plan.max_ctas, triton.cdiv(plan.tile, block_m), triton.cdiv(n, block_n))
+        ](
+            act,
+            act_scale,
+            row_scale,
+            weight,
+            weight_scale,
+            ones,
+            out,
+            tiles,
+            MAX_CTAS=plan.max_ctas,
+            N=n,
+            K=k,
+            TILE=plan.tile,
+            BM=block_m,
+            BN=block_n,
+            BK=block_k,
+            num_warps=num_warps,
+            num_stages=2,
+        )
+
     return out
